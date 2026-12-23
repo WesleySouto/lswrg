@@ -13,13 +13,18 @@ on:
       - 'legostarwarsthevideogame/**'
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
+
+env:
+  GEKKO_RECOMP_REPO: https://github.com/Producdevity/gekko-recomp
+  GEKKO_RECOMP_COMMIT: fbe643bc136d010e01b71487967d4a8647a6e3fb
 
 jobs:
   build:
-    name: Build gc-recomp + Starlet + Translate
+    name: Build gekko-recomp + Starlet + Translate
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -31,9 +36,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git cmake g++ meson ninja-build \
-            dolphin-emu \
-            wget ca-certificates gh
+            cmake ninja-build meson pkg-config \
+            libssl-dev libcurl4-openssl-dev \
+            python3 python3-pip \
+            dolphin-emu-nogui \
+            wget git gh
 
       - name: Set up port directory
         run: |
@@ -63,30 +70,107 @@ jobs:
           fi
           echo "Disco encontrado: $RVZ_FILE"
 
-      - name: Clone gc-recomp
+      - name: Clone gekko-recomp (pinned commit)
         run: |
-          git clone --recursive https://github.com/Producdevity/gc-recomp.git "${PORT_DIR}/build/gc-recomp"
+          git clone --recursive "${{ env.GEKKO_RECOMP_REPO }}" "${PORT_DIR}/build/gekko-recomp"
+          cd "${PORT_DIR}/build/gekko-recomp"
+          git checkout ${{ env.GEKKO_RECOMP_COMMIT }}
+          git submodule update --init --recursive
 
-      - name: Build gc-recomp
+      - name: Patch gekko-recomp rotate builtin
         run: |
-          mkdir -p "${PORT_DIR}/build/gc-recomp-build"
-          cd "${PORT_DIR}/build/gc-recomp-build"
-          cmake "${PORT_DIR}/build/gc-recomp" \
+          # Try multiple possible locations for the rotate builtin
+          if [ -f "${PORT_DIR}/build/gekko-recomp/runtime/include/gcrt/recomp.h" ]; then
+            sed -i 's/__builtin_rotateleft32((uint32_t)(x), (uint32_t)(n))/((((uint32_t)(x)) << ((uint32_t)(n))) | (((uint32_t)(x)) >> (32 - ((uint32_t)(n)))))/g' "${PORT_DIR}/build/gekko-recomp/runtime/include/gcrt/recomp.h"
+          fi
+          if [ -f "${PORT_DIR}/build/gekko-recomp/src/common/bitops.h" ]; then
+            cat > /tmp/rotate.patch << 'EOF'
+            #if defined(__GNUC__) && !defined(__clang__)
+            #define __builtin_rotateleft32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+            #define __builtin_rotateright32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+            #endif
+            EOF
+            sed -i '/#pragma once/a #if defined(__GNUC__) && !defined(__clang__)\n#define __builtin_rotateleft32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))\n#define __builtin_rotateright32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))\n#endif' "${PORT_DIR}/build/gekko-recomp/src/common/bitops.h"
+          fi
+
+      - name: Patch fiber_aarch64.S assembly (fix stp/ldp offsets)
+        run: |
+          FIBER_S="${PORT_DIR}/build/gekko-recomp/runtime/src/fiber_aarch64.S"
+          if [ -f "$FIBER_S" ]; then
+            # Fix stp/ldp instructions missing offsets - add proper offsets
+            # Stack frame: 12 GPRs (x19-x30) * 8 = 96 bytes, 8 FPRs (d8-d15) * 16 = 128 bytes
+            # Total 224 bytes, aligned to 16 = 224 bytes
+            # Use pre-indexed for stores, post-indexed for loads
+            sed -i 's/stp x19,x20,\[sp,$/stp x19,x20,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp x21,x22,\[sp,$/stp x21,x22,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp x23,x24,\[sp,$/stp x23,x24,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp x25,x26,\[sp,$/stp x25,x26,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp x27,x28,\[sp,$/stp x27,x28,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp x29,x30,\[sp,$/stp x29,x30,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp d8,d9,\[sp,$/stp d8,d9,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp d10,d11,\[sp,$/stp d10,d11,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp d12,d13,\[sp,$/stp d12,d13,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/stp d14,d15,\[sp,$/stp d14,d15,[sp,#-16]!/g' "$FIBER_S"
+            sed -i 's/ldp x19,x20,\[sp,$/ldp x19,x20,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp x21,x22,\[sp,$/ldp x21,x22,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp x23,x24,\[sp,$/ldp x23,x24,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp x25,x26,\[sp,$/ldp x25,x26,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp x27,x28,\[sp,$/ldp x27,x28,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp x29,x30,\[sp,$/ldp x29,x30,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp d8,d9,\[sp,$/ldp d8,d9,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp d10,d11,\[sp,$/ldp d10,d11,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp d12,d13,\[sp,$/ldp d12,d13,[sp],#16/g' "$FIBER_S"
+            sed -i 's/ldp d14,d15,\[sp,$/ldp d14,d15,[sp],#16/g' "$FIBER_S"
+            # Fix x0-based stores/loads (fiber context save/restore)
+            sed -i 's/stp x19,x20,\[x0,$/stp x19,x20,[x0,#0]/g' "$FIBER_S"
+            sed -i 's/stp x21,x22,\[x0,$/stp x21,x22,[x0,#16]/g' "$FIBER_S"
+            sed -i 's/stp x23,x24,\[x0,$/stp x23,x24,[x0,#32]/g' "$FIBER_S"
+            sed -i 's/stp x25,x26,\[x0,$/stp x25,x26,[x0,#48]/g' "$FIBER_S"
+            sed -i 's/stp x27,x28,\[x0,$/stp x27,x28,[x0,#64]/g' "$FIBER_S"
+            sed -i 's/stp x29,x30,\[x0,$/stp x29,x30,[x0,#80]/g' "$FIBER_S"
+            sed -i 's/stp d8,d9,\[x0,$/stp d8,d9,[x0,#96]/g' "$FIBER_S"
+            sed -i 's/stp d10,d11,\[x0,$/stp d10,d11,[x0,#112]/g' "$FIBER_S"
+            sed -i 's/stp d12,d13,\[x0,$/stp d12,d13,[x0,#128]/g' "$FIBER_S"
+            sed -i 's/stp d14,d15,\[x0,$/stp d14,d15,[x0,#144]/g' "$FIBER_S"
+            sed -i 's/ldp x19,x20,\[x0,$/ldp x19,x20,[x0,#0]/g' "$FIBER_S"
+            sed -i 's/ldp x21,x22,\[x0,$/ldp x21,x22,[x0,#16]/g' "$FIBER_S"
+            sed -i 's/ldp x23,x24,\[x0,$/ldp x23,x24,[x0,#32]/g' "$FIBER_S"
+            sed -i 's/ldp x25,x26,\[x0,$/ldp x25,x26,[x0,#48]/g' "$FIBER_S"
+            sed -i 's/ldp x27,x28,\[x0,$/ldp x27,x28,[x0,#64]/g' "$FIBER_S"
+            sed -i 's/ldp x29,x30,\[x0,$/ldp x29,x30,[x0,#80]/g' "$FIBER_S"
+            sed -i 's/ldp d8,d9,\[x0,$/ldp d8,d9,[x0,#96]/g' "$FIBER_S"
+            sed -i 's/ldp d10,d11,\[x0,$/ldp d10,d11,[x0,#112]/g' "$FIBER_S"
+            sed -i 's/ldp d12,d13,\[x0,$/ldp d12,d13,[x0,#128]/g' "$FIBER_S"
+            sed -i 's/ldp d14,d15,\[x0,$/ldp d14,d15,[x0,#144]/g' "$FIBER_S"
+            # Fix mov operand issues
+            sed -i 's/mov x2,$/mov x2, x0/g' "$FIBER_S"
+            sed -i 's/mov x0,$/mov x0, x1/g' "$FIBER_S"
+            sed -i 's/mov x1,$/mov x1, x2/g' "$FIBER_S"
+            # Fix str missing operand
+            sed -i 's/str x2,$/str x2, [x0,#160]/g' "$FIBER_S"
+            # Fix brk
+            sed -i 's/^brk$/brk #0/g' "$FIBER_S"
+            # Fix ldr missing operand
+            sed -i 's/ldr x2,\[x0,$/ldr x2, [x0,#160]/g' "$FIBER_S"
+            echo "Patched fiber_aarch64.S"
+          fi
+
+      - name: Build gekko-recomp
+        run: |
+          mkdir -p "${PORT_DIR}/build/gekko-recomp-build"
+          cd "${PORT_DIR}/build/gekko-recomp-build"
+          cmake "${PORT_DIR}/build/gekko-recomp" \
             -DGC_BUILD_RECOMPILER=ON \
             -DGC_FRONTEND=OFF \
             -DGC_TESTS=OFF \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build . --config Release --parallel $(nproc)
 
-      - name: Clone Starlet
-        run: |
-          git clone https://github.com/Producdevity/starlet.git "${PORT_DIR}/build/starlet"
-
       - name: Build Starlet
         run: |
-          cd "${PORT_DIR}/build/starlet"
-          meson setup build
-          ninja -C build
+          cd "${PORT_DIR}/build/gekko-recomp/starlet"
+          meson setup builddir --buildtype=release
+          ninja -C builddir
 
       - name: Extract main.dol from RVZ
         run: |
@@ -99,9 +183,9 @@ jobs:
           fi
           echo "main.dol extraído com sucesso"
 
-      - name: Run gc-recomp translate
+      - name: Run gekko-recomp translate
         run: |
-          "${PORT_DIR}/build/gc-recomp-build/gekko-recomp" translate \
+          "${PORT_DIR}/build/gekko-recomp-build/gekko-recomp" translate \
             --dol "${PORT_DIR}/main.dol" \
             --symbols "${PORT_DIR}/GL5E4F.symbols.txt" \
             --config "${PORT_DIR}/GL5E4F.cfg" \
