@@ -1,0 +1,149 @@
+name: Build LEGO Star Wars Native Port
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag da release com o .rvz (ex: game-disc-v1). Deixe vazio para latest.'
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - 'legostarwarsthevideogame/**'
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  GEKKO_RECOMP_REPO: https://github.com/Producdevity/gekko-recomp
+  GEKKO_RECOMP_COMMIT: fbe643bc136d010e01b71487967d4a8647a6e3fb
+
+jobs:
+  build:
+    name: Build gekko-recomp + Starlet + Translate
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build meson pkg-config \
+            libssl-dev libcurl4-openssl-dev \
+            python3 python3-pip \
+            dolphin-emu-nogui \
+            wget git gh
+
+      - name: Set up port directory
+        run: |
+          PORT_DIR="${{ github.workspace }}/legostarwarsthevideogame"
+          echo "PORT_DIR=$PORT_DIR" >> $GITHUB_ENV
+
+      - name: Download disc image from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          PORT_DIR="${PORT_DIR}"
+          mkdir -p "${PORT_DIR}/gamefiles"
+
+          if [ -n "$RELEASE_TAG" ]; then
+            echo "Baixando da release: $RELEASE_TAG"
+            gh release download "$RELEASE_TAG" --repo="${{ github.repository }}" --dir="${PORT_DIR}/gamefiles" --pattern="*.rvz" --pattern="*.iso" --pattern="*.gcm"
+          else
+            echo "Baixando da release mais recente..."
+            gh release download --repo="${{ github.repository }}" --dir="${PORT_DIR}/gamefiles" --pattern="*.rvz" --pattern="*.iso" --pattern="*.gcm"
+          fi
+
+          RVZ_FILE=$(find "${PORT_DIR}/gamefiles" -name "*.rvz" -o -name "*.iso" -o -name "*.gcm" | head -1)
+          if [ -z "$RVZ_FILE" ]; then
+            echo "::error::Nenhuma imagem de disco encontrada na release. Crie uma release e anexe o .rvz/.iso/.gcm"
+            exit 1
+          fi
+          echo "Disco encontrado: $RVZ_FILE"
+
+      - name: Clone gekko-recomp (pinned commit)
+        run: |
+          git clone --recursive "${{ env.GEKKO_RECOMP_REPO }}" "${PORT_DIR}/build/gekko-recomp"
+          cd "${PORT_DIR}/build/gekko-recomp"
+          git checkout ${{ env.GEKKO_RECOMP_COMMIT }}
+          git submodule update --init --recursive
+
+      - name: Patch gekko-recomp rotate builtin
+        run: |
+          # Try multiple possible locations for the rotate builtin
+          if [ -f "${PORT_DIR}/build/gekko-recomp/runtime/include/gcrt/recomp.h" ]; then
+            sed -i 's/__builtin_rotateleft32((uint32_t)(x), (uint32_t)(n))/((((uint32_t)(x)) << ((uint32_t)(n))) | (((uint32_t)(x)) >> (32 - ((uint32_t)(n)))))/g' "${PORT_DIR}/build/gekko-recomp/runtime/include/gcrt/recomp.h"
+          fi
+          if [ -f "${PORT_DIR}/build/gekko-recomp/src/common/bitops.h" ]; then
+            cat > /tmp/rotate.patch << 'EOF'
+            #if defined(__GNUC__) && !defined(__clang__)
+            #define __builtin_rotateleft32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+            #define __builtin_rotateright32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+            #endif
+            EOF
+            sed -i '/#pragma once/a #if defined(__GNUC__) && !defined(__clang__)\n#define __builtin_rotateleft32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))\n#define __builtin_rotateright32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))\n#endif' "${PORT_DIR}/build/gekko-recomp/src/common/bitops.h"
+          fi
+
+      - name: Build gekko-recomp
+        run: |
+          mkdir -p "${PORT_DIR}/build/gekko-recomp-build"
+          cd "${PORT_DIR}/build/gekko-recomp-build"
+          cmake "${PORT_DIR}/build/gekko-recomp" \
+            -DGC_BUILD_RECOMPILER=ON \
+            -DGC_FRONTEND=OFF \
+            -DGC_TESTS=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build . --config Release --parallel $(nproc)
+
+      - name: Build Starlet
+        run: |
+          cd "${PORT_DIR}/build/gekko-recomp/starlet"
+          meson setup builddir --buildtype=release
+          ninja -C builddir
+
+      - name: Extract main.dol from RVZ
+        run: |
+          RVZ_FILE=$(find "${PORT_DIR}/gamefiles" -name "*.rvz" -o -name "*.iso" -o -name "*.gcm" | head -1)
+          echo "Extraindo main.dol de: $RVZ_FILE"
+          dolphin-emu-nogui -e "$RVZ_FILE" --extract-main-dol "${PORT_DIR}/main.dol"
+          if [ ! -f "${PORT_DIR}/main.dol" ]; then
+            echo "::error::Falha ao extrair main.dol"
+            exit 1
+          fi
+          echo "main.dol extraído com sucesso"
+
+      - name: Run gekko-recomp translate
+        run: |
+          "${PORT_DIR}/build/gekko-recomp-build/gekko-recomp" translate \
+            --dol "${PORT_DIR}/main.dol" \
+            --symbols "${PORT_DIR}/GL5E4F.symbols.txt" \
+            --config "${PORT_DIR}/GL5E4F.cfg" \
+            --output "${PORT_DIR}/legostarwarsthevideogame.aarch64"
+
+      - name: Verify output binary
+        run: |
+          file "${PORT_DIR}/legostarwarsthevideogame.aarch64"
+          ls -lh "${PORT_DIR}/legostarwarsthevideogame.aarch64"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: legostarwarsthevideogame-aarch64
+          path: legostarwarsthevideogame/legostarwarsthevideogame.aarch64
+          retention-days: 30
+
+      - name: Create release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: legostarwarsthevideogame/legostarwarsthevideogame.aarch64
+          generate_release_notes: true

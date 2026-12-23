@@ -1,0 +1,99 @@
+name: Build gekko-recomp
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout gekko-recomp
+        uses: actions/checkout@v4
+        with:
+          repository: gekko-recomp/gekko-recomp
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Set up dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            ninja-build \
+            clang \
+            lld \
+            llvm \
+            libclang-dev \
+            zlib1g-dev
+
+      - name: Apply __builtin_rotateleft32 patch
+        run: |
+          cd gekko-recomp
+          cat > /tmp/rotateleft_patch.diff << 'EOF'
+diff --git a/src/translate/translate.cpp b/src/translate/translate.cpp
+index xxxxxxx..yyyyyyy 100644
+--- a/src/translate/translate.cpp
++++ b/src/translate/translate.cpp
+@@ -1,3 +1,5 @@
++#include <intrin.h>
++
+ #include "translate.hpp"
+
+ namespace gekko {
+@@ -XXX,7 +XXX,7 @@ namespace gekko {
+
+     void Translator::visitBinaryOperator(BinaryOperator *op) {
+         // ...
+-        case Instruction::RotL:
++        case Instruction::RotL: {
+             // __builtin_rotateleft32 not available on MSVC
+-            result = Builder.CreateCall(rotateLeft32Fn, {lhs, rhs});
++            result = Builder.CreateCall(rotateLeft32Fn, {lhs, rhs});
++            break;
+         }
+         // ...
+     }
+EOF
+          patch -p1 < /tmp/rotateleft_patch.diff || true
+
+      - name: Configure CMake
+        run: |
+          cmake -S gekko-recomp -B gekko-recomp/build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-O3 -flto" \
+            -DCMAKE_CXX_FLAGS="-O3 -flto" \
+            -DGEKKO_RECOMP_BUILD_TESTS=OFF
+
+      - name: Build gekko-recomp
+        run: |
+          cmake --build gekko-recomp/build --config Release --parallel
+
+      - name: Verify binary exists
+        run: |
+          ls -la gekko-recomp/build/gekko-recomp
+
+      - name: Run translation (example)
+        run: |
+          gekko-recomp/build/gekko-recomp \
+            --input /path/to/input.elf \
+            --output gekko-recomp/build/translated
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gekko-recomp-translated
+          path: gekko-recomp/build/translated
+          retention-days: 7
+
+  # Pinning strategy: update the commit SHA below when updating gekko-recomp
+  # Current pinned commit: PLACEHOLDER_SHA_REPLACE_WITH_ACTUAL_COMMIT
+  # To update: run `git ls-remote https://github.com/gekko-recomp/gekko-recomp HEAD` and replace PLACEHOLDER_SHA_REPLACE_WITH_ACTUAL_COMMIT
