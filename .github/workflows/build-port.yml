@@ -84,12 +84,7 @@ jobs:
             sed -i 's/__builtin_rotateleft32((uint32_t)(x), (uint32_t)(n))/((((uint32_t)(x)) << ((uint32_t)(n))) | (((uint32_t)(x)) >> (32 - ((uint32_t)(n)))))/g' "${PORT_DIR}/build/gekko-recomp/runtime/include/gcrt/recomp.h"
           fi
           if [ -f "${PORT_DIR}/build/gekko-recomp/src/common/bitops.h" ]; then
-            cat > /tmp/rotate.patch << 'EOF'
-            #if defined(__GNUC__) && !defined(__clang__)
-            #define __builtin_rotateleft32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
-            #define __builtin_rotateright32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
-            #endif
-            EOF
+            # Add GCC rotate builtins after #pragma once
             sed -i '/#pragma once/a #if defined(__GNUC__) && !defined(__clang__)\n#define __builtin_rotateleft32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))\n#define __builtin_rotateright32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))\n#endif' "${PORT_DIR}/build/gekko-recomp/src/common/bitops.h"
           fi
 
