@@ -13,18 +13,13 @@ on:
       - 'legostarwarsthevideogame/**'
 
 permissions:
-  contents: write
-  actions: read
-
-env:
-  GEKKO_RECOMP_REPO: https://github.com/Producdevity/gekko-recomp
-  GEKKO_RECOMP_COMMIT: fbe643bc136d010e01b71487967d4a8647a6e3fb
+  contents: read
 
 jobs:
   build:
-    name: Build gekko-recomp + Starlet + Translate
+    name: Build gc-recomp + Starlet + Translate
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -36,11 +31,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build meson pkg-config \
-            libssl-dev libcurl4-openssl-dev \
-            python3 python3-pip \
-            dolphin-emu-nogui \
-            wget git gh
+            git cmake g++ meson ninja-build \
+            dolphin-emu \
+            wget ca-certificates gh
 
       - name: Set up port directory
         run: |
@@ -70,45 +63,30 @@ jobs:
           fi
           echo "Disco encontrado: $RVZ_FILE"
 
-      - name: Clone gekko-recomp (pinned commit)
+      - name: Clone gc-recomp
         run: |
-          git clone --recursive "${{ env.GEKKO_RECOMP_REPO }}" "${PORT_DIR}/build/gekko-recomp"
-          cd "${PORT_DIR}/build/gekko-recomp"
-          git checkout ${{ env.GEKKO_RECOMP_COMMIT }}
-          git submodule update --init --recursive
+          git clone --recursive https://github.com/Producdevity/gc-recomp.git "${PORT_DIR}/build/gc-recomp"
 
-      - name: Patch gekko-recomp rotate builtin
+      - name: Build gc-recomp
         run: |
-          # Try multiple possible locations for the rotate builtin
-          if [ -f "${PORT_DIR}/build/gekko-recomp/runtime/include/gcrt/recomp.h" ]; then
-            sed -i 's/__builtin_rotateleft32((uint32_t)(x), (uint32_t)(n))/((((uint32_t)(x)) << ((uint32_t)(n))) | (((uint32_t)(x)) >> (32 - ((uint32_t)(n)))))/g' "${PORT_DIR}/build/gekko-recomp/runtime/include/gcrt/recomp.h"
-          fi
-          if [ -f "${PORT_DIR}/build/gekko-recomp/src/common/bitops.h" ]; then
-            cat > /tmp/rotate.patch << 'EOF'
-            #if defined(__GNUC__) && !defined(__clang__)
-            #define __builtin_rotateleft32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
-            #define __builtin_rotateright32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
-            #endif
-            EOF
-            sed -i '/#pragma once/a #if defined(__GNUC__) && !defined(__clang__)\n#define __builtin_rotateleft32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))\n#define __builtin_rotateright32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))\n#endif' "${PORT_DIR}/build/gekko-recomp/src/common/bitops.h"
-          fi
-
-      - name: Build gekko-recomp
-        run: |
-          mkdir -p "${PORT_DIR}/build/gekko-recomp-build"
-          cd "${PORT_DIR}/build/gekko-recomp-build"
-          cmake "${PORT_DIR}/build/gekko-recomp" \
+          mkdir -p "${PORT_DIR}/build/gc-recomp-build"
+          cd "${PORT_DIR}/build/gc-recomp-build"
+          cmake "${PORT_DIR}/build/gc-recomp" \
             -DGC_BUILD_RECOMPILER=ON \
             -DGC_FRONTEND=OFF \
             -DGC_TESTS=OFF \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build . --config Release --parallel $(nproc)
 
+      - name: Clone Starlet
+        run: |
+          git clone https://github.com/Producdevity/starlet.git "${PORT_DIR}/build/starlet"
+
       - name: Build Starlet
         run: |
-          cd "${PORT_DIR}/build/gekko-recomp/starlet"
-          meson setup builddir --buildtype=release
-          ninja -C builddir
+          cd "${PORT_DIR}/build/starlet"
+          meson setup build
+          ninja -C build
 
       - name: Extract main.dol from RVZ
         run: |
@@ -121,9 +99,9 @@ jobs:
           fi
           echo "main.dol extraído com sucesso"
 
-      - name: Run gekko-recomp translate
+      - name: Run gc-recomp translate
         run: |
-          "${PORT_DIR}/build/gekko-recomp-build/gekko-recomp" translate \
+          "${PORT_DIR}/build/gc-recomp-build/gekko-recomp" translate \
             --dol "${PORT_DIR}/main.dol" \
             --symbols "${PORT_DIR}/GL5E4F.symbols.txt" \
             --config "${PORT_DIR}/GL5E4F.cfg" \
